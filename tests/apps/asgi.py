@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import pathlib
 
 import sniffio
@@ -64,6 +65,26 @@ async def pathsend(scope, receive, send):
     path = pathlib.Path.cwd() / 'tests' / 'fixtures' / 'media.png'
     await send(MEDIA_RESPONSE)
     await send({'type': 'http.response.pathsend', 'path': str(path)})
+
+
+async def pathsend_range(scope, receive, send):
+    headers_dict = {k.decode('utf8'): v.decode('utf8') for k, v in scope['headers']}
+    file_path = headers_dict['file-path']
+    range_header = headers_dict['range']
+    start, end = [int(v) for v in range_header.removeprefix('bytes=').split('-')]
+    file_size = os.stat(file_path).st_size
+    if start >= file_size:
+        await send({'type': 'http.response.start', 'status': 416, 'headers': [[b'content-range', f'bytes */{file_size}'.encode()], [b'4xx-reason', b'out']]})
+        return await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
+    if end >= file_size:
+        end = file_size - 1
+    if start > end:
+        await send({'type': 'http.response.start', 'status': 416, 'headers': [[b'content-range', f'bytes */{file_size}'.encode()], [b'4xx-reason', b'invalid']]})
+        return await send({'type': 'http.response.body', 'body': b'', 'more_body': False})
+
+    headers = [[b'content-type', b'text/plain'], [b'content-length', str(end - start + 1).encode()], [b'content-range', f'bytes {start}-{end}/{file_size}'.encode()]]
+    await send({'type': 'http.response.start', 'status': 206, 'headers': headers})
+    await send({'type': 'http.response.pathsend', 'path': file_path, 'start': start, 'end': end + 1})
 
 
 async def ws_reject(scope, receive, send):
@@ -185,6 +206,7 @@ def app(scope, receive, send):
         '/sniffio': sniff_aio_impl,
         '/echo': echo,
         '/file': pathsend,
+        '/file_range': pathsend_range,
         '/ws_reject': ws_reject,
         '/ws_info': ws_info,
         '/ws_echo': ws_echo,

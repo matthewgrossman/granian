@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     conversion::FutureResultToPy,
-    http::{HTTPResponse, HTTPResponseBody, HV_SERVER, response_404},
+    http::{HTTPResponse, HTTPResponseBody, HV_SERVER, response_404, response_416},
     runtime::{
         Runtime, RuntimeRef, done_future_into_py, empty_future_into_py, err_future_into_py, future_into_py_futlike,
     },
@@ -295,6 +295,48 @@ impl ASGIHTTPProtocol {
                 }
                 _ => error_flow!("Response not started"),
             },
+            Ok(ASGIMessageType::HTTPResponseFileRange(file_path, start, end)) => match (
+                self.response_started.load(atomic::Ordering::Relaxed),
+                self.tx.lock().unwrap().take(),
+            ) {
+                (true, Some(tx)) => {
+                    let (status, headers) = self.response_intent.lock().unwrap().take().unwrap();
+                    self.sent_response_code.store(status, atomic::Ordering::Relaxed);
+                    self.rt.spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                        let res = match File::open(&file_path).await {
+                            Ok(mut file) => {
+                                // Seek to start position
+                                match file.seek(std::io::SeekFrom::Start(start)).await {
+                                    Ok(_) => {
+                                        let limited = file.take(end - start);
+                                        let stream = ReaderStream::with_capacity(limited, 131_072);
+                                        let stream_body =
+                                            http_body_util::StreamBody::new(stream.map_ok(body::Frame::data));
+                                        let mut res = Response::new(
+                                            BodyExt::map_err(stream_body, std::convert::Into::into).boxed(),
+                                        );
+                                        *res.status_mut() = StatusCode::from_u16(status).unwrap();
+                                        *res.headers_mut() = headers;
+                                        res
+                                    }
+                                    Err(_) => {
+                                        log::error!("Cannot seek in file {}", &file_path);
+                                        response_416()
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                log::info!("Cannot open file {}", &file_path);
+                                response_404()
+                            }
+                        };
+                        let _ = tx.send(res);
+                    });
+                    empty_future_into_py(py)
+                }
+                _ => error_flow!("Response not started"),
+            },
             Err(err) => Err(err.into()),
             _ => error_message!(),
         }
@@ -535,7 +577,19 @@ fn adapt_message_type(py: Python, message: &Bound<PyDict>) -> Result<ASGIMessage
                     adapt_headers(py, message).map_err(|_| UnsupportedASGIMessage)?,
                 ))),
                 "http.response.body" => Ok(ASGIMessageType::HTTPResponseBody(adapt_body(py, message))),
-                "http.response.pathsend" => Ok(ASGIMessageType::HTTPResponseFile(adapt_file(py, message)?)),
+                "http.response.pathsend" => {
+                    // Check if range parameters are present
+                    match (
+                        message.get_item(pyo3::intern!(py, "start")),
+                        message.get_item(pyo3::intern!(py, "end")),
+                    ) {
+                        (Ok(Some(start_item)), Ok(Some(end_item))) => {
+                            let (path, start, end) = adapt_file_range(py, message, start_item, end_item)?;
+                            Ok(ASGIMessageType::HTTPResponseFileRange(path, start, end))
+                        }
+                        _ => Ok(ASGIMessageType::HTTPResponseFile(adapt_file(py, message)?)),
+                    }
+                }
                 "websocket.accept" => {
                     let subproto: Option<String> = match message.get_item(pyo3::intern!(py, "subprotocol")) {
                         Ok(Some(item)) => item.extract::<String>().map(Some).unwrap_or(None),
@@ -615,6 +669,25 @@ fn adapt_file(py: Python, message: &Bound<PyDict>) -> PyResult<String> {
         Some(item) => item.extract(),
         _ => error_message!(),
     }
+}
+
+#[inline(always)]
+fn adapt_file_range(
+    py: Python,
+    message: &Bound<PyDict>,
+    start_item: Bound<PyAny>,
+    end_item: Bound<PyAny>,
+) -> PyResult<(String, u64, u64)> {
+    let path = match message.get_item(pyo3::intern!(py, "path"))? {
+        Some(item) => item.extract()?,
+        _ => return error_message!(),
+    };
+    let start: u64 = start_item.extract()?;
+    let end: u64 = end_item.extract()?;
+    if start >= end {
+        return Err(pyo3::exceptions::PyValueError::new_err("Invalid range"));
+    }
+    Ok((path, start, end))
 }
 
 #[inline(always)]

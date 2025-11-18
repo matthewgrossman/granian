@@ -52,6 +52,19 @@ pub(crate) fn response_500() -> HTTPResponse {
         .unwrap()
 }
 
+pub(crate) fn response_416() -> HTTPResponse {
+    let mut builder = Response::builder().status(416);
+    let headers = builder.headers_mut().unwrap();
+    headers.insert(HK_SERVER, HV_SERVER);
+    builder
+        .body(
+            http_body_util::Full::new("Range not satisfiable".into())
+                .map_err(|e| match e {})
+                .boxed(),
+        )
+        .unwrap()
+}
+
 #[inline(always)]
 pub(crate) fn empty_body() -> HTTPResponseBody {
     http_body_util::Empty::<Bytes>::new().map_err(|e| match e {}).boxed()

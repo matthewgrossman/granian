@@ -5,6 +5,7 @@ pub(crate) enum ASGIMessageType {
     HTTPResponseStart((u16, HeaderMap)),
     HTTPResponseBody((Box<[u8]>, bool)),
     HTTPResponseFile(String),
+    HTTPResponseFileRange(String, u64, u64),
     HTTPDisconnect,
     HTTPRequestBody((body::Bytes, bool)),
     WSAccept(Option<String>),
